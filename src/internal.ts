@@ -3,12 +3,22 @@ import { FormData, File } from 'formdata-node'
 import { fileFromPath } from 'formdata-node/file-from-path';
 import path from 'path';
 import * as mime from 'mime-types';
-import fs from 'fs'; 
+import fs from 'fs';
+import sharp from 'sharp';
 
 import axios from 'axios';
 import type { AxiosRequestConfig } from 'axios';
 
 const logger = new Logger('yunhu')
+
+// 排版类型
+type FormatType = "text" | "markdown" | "html"
+
+// 支持的图片MIME类型
+const VALID_IMAGE_TYPES = [
+  'image/jpeg', 'image/png', 'image/gif', 'image/webp',
+  'image/bmp', 'image/tiff', 'image/svg+xml', 'image/x-icon'
+];
 
 export default class Internal {
   constructor(private http: HTTP, private token: string, private apiendpoint: string) { }
@@ -17,27 +27,137 @@ export default class Internal {
     return this.http.post(`/bot/send?token=${this.token}`, payload)
   }
 
+  // 验证是否为真实图片
+  private async validateImage(buffer: Buffer): Promise<{ format: string, mimeType: string }> {
+    try {
+      // 使用sharp验证图片格式
+      const metadata = await sharp(buffer).metadata();
+      
+      if (!metadata.format) {
+        throw new Error('无法识别图片格式');
+      }
+      
+      // 映射sharp格式到MIME类型
+      const formatMap: Record<string, string> = {
+        'jpeg': 'image/jpeg',
+        'jpg': 'image/jpeg',
+        'png': 'image/png',
+        'gif': 'image/gif',
+        'webp': 'image/webp',
+        'tiff': 'image/tiff',
+        'svg': 'image/svg+xml',
+        'ico': 'image/x-icon',
+        'bmp': 'image/bmp'
+      };
+      
+      const mimeType = formatMap[metadata.format];
+      if (!mimeType) {
+        throw new Error(`不支持的图片格式: ${metadata.format}`);
+      }
+      
+      return { format: metadata.format, mimeType };
+    } catch (error) {
+      logger.error('图片验证失败:', error.message);
+      throw new Error('上传的文件不是有效的图片');
+    }
+  }
+
   async uploadImage(image: string | Buffer | any): Promise<string> {
     const form = new FormData()
-    let fileName = 'image.png'; 
-    let mimeType = 'image/png'; 
+    let fileName = 'image.png';
+    let mimeType = 'image/png';
+    const MAX_SIZE = 10 * 1024 * 1024; // 10MB限制
 
+    // 添加图片压缩函数
+    const compressImage = async (buffer: Buffer, originalMime: string): Promise<{ buffer: Buffer, mimeType: string }> => {
+      // 验证图片格式
+      const { mimeType: validMime } = await this.validateImage(buffer);
+      const originalSize = buffer.length;
+      const originalMB = (originalSize / (1024 * 1024)).toFixed(2);
+      
+      logger.info(`原始图片类型: ${validMime}, 大小: ${originalMB}MB`);
+      
+      if (originalSize <= MAX_SIZE) {
+        logger.info(`图片小于10MB，保持原始格式`);
+        return { buffer, mimeType: validMime };
+      }
+
+      logger.warn(`检测到大图片（${originalMB}MB），开始压缩...`);
+      
+      try {
+        let compressBuffer = buffer;
+        let compressMime = validMime;
+        let sharpInstance = sharp(buffer);
+
+        // 动图保持原格式压缩
+        const isAnimated = validMime.includes('gif') || validMime.includes('webp');
+        if (!isAnimated) {
+          // 非动图转换为JPG格式
+          compressMime = 'image/jpeg';
+          sharpInstance = sharpInstance.jpeg({ 
+            quality: 80, 
+            progressive: true,
+            mozjpeg: true
+          });
+          logger.info(`非动图类型，转换为JPG格式压缩`);
+        } else {
+          logger.info(`动图类型，保持${validMime}格式压缩`);
+        }
+
+        // 计算缩放比例
+        const targetRatio = Math.sqrt(MAX_SIZE / originalSize) * 0.95;
+        
+        // 获取原始尺寸
+        const metadata = await sharp(buffer).metadata();
+        const originalWidth = metadata.width || 1920;
+        const originalHeight = metadata.height || 1080;
+        
+        // 计算新尺寸
+        const newWidth = Math.floor(originalWidth * targetRatio);
+        const newHeight = Math.floor(originalHeight * targetRatio);
+        
+        logger.info(`一次性压缩尺寸: ${originalWidth}x${originalHeight} -> ${newWidth}x${newHeight}`);
+
+        // 执行压缩
+        compressBuffer = await sharpInstance
+          .resize(newWidth, newHeight)
+          .toBuffer();
+
+        // 记录压缩结果
+        const compressedSize = compressBuffer.length;
+        const compressedMB = (compressedSize / (1024 * 1024)).toFixed(2);
+        
+        if (compressedSize <= MAX_SIZE) {
+          logger.info(`压缩成功！大小: ${compressedMB}MB, 格式: ${compressMime}`);
+          return { buffer: compressBuffer, mimeType: compressMime };
+        }
+        
+        // 如果仍超过限制
+        const finalMB = (compressedSize / (1024 * 1024)).toFixed(2);
+        logger.error(`压缩后图片仍超过限制 (${finalMB}MB)`);
+        throw new Error(`无法将图片压缩至10MB以下`);
+        
+      } catch (error) {
+        logger.error('图片压缩失败:', error);
+        throw new Error('图片压缩失败，无法上传');
+      }
+    };
+
+    // 处理图片数据
+    let imageBuffer: Buffer | null = null;
+    
     if (image && typeof image === 'object' && image.type === 'image') {
       fileName = image.attrs?.filename || fileName;
-      mimeType = image.attrs?.mime || mimeType;
       if (image.attrs?.url) {
         const response = await this.http.get(image.attrs.url, { responseType: 'arraybuffer' });
-        const file = new File([Buffer.from(response)], fileName, { type: mimeType });
-        form.append('image', file);
+        imageBuffer = Buffer.from(response);
       } else if (image.attrs?.data) {
-        const file = new File([image.attrs.data], fileName, { type: mimeType });
-        form.append('image', file);
+        imageBuffer = image.attrs.data;
       } else {
         throw new Error('图片元素缺少 url 或 data 属性');
       }
     } else if (Buffer.isBuffer(image)) {
-      const file = new File([image], fileName, { type: mimeType });
-      form.append('image', file);
+      imageBuffer = image;
     } else if (typeof image === 'string') {
       if (image.startsWith('data:image/')) {
         const parts = image.split(',');
@@ -47,12 +167,10 @@ export default class Internal {
           mimeType = inferredMime;
           fileName = `image.${mime.extension(inferredMime) || 'png'}`;
         }
-        const buffer = Buffer.from(base64Data, 'base64');
-        const file = new File([buffer], fileName, { type: mimeType });
-        form.append('image', file);
+        imageBuffer = Buffer.from(base64Data, 'base64');
       } else if (image.startsWith('http://') || image.startsWith('https://')) {
         const response = await this.http.get(image, { responseType: 'arraybuffer' });
-        const buffer = Buffer.from(new Uint8Array(response));
+        imageBuffer = Buffer.from(new Uint8Array(response));
         const urlParts = image.split('/');
         fileName = urlParts[urlParts.length - 1].split('?')[0];
         const ext = path.extname(fileName);
@@ -67,8 +185,6 @@ export default class Internal {
         } else if (fileName.indexOf('.') === -1) {
           fileName = `image.png`;
         }
-        const file = new File([buffer], fileName, { type: mimeType });
-        form.append('image', file);
       } else { // 本地文件路径
         const resolvedPath = path.resolve(image);
         fileName = path.basename(resolvedPath);
@@ -77,32 +193,74 @@ export default class Internal {
           mimeType = inferredMime;
         }
         const file = await fileFromPath(resolvedPath);
-        form.append('image', file);
+        imageBuffer = Buffer.from(await file.arrayBuffer());
       }
     } else {
       throw new Error('上传图片只支持路径、URL、base64、Buffer 或 h.Element 类型');
     }
-    try {
-      for (const [key, value] of form.entries()) {
-        // logger.info('图片字段:', key);
-        // logger.info('图片值:', value);
-      }
 
+    // 1. 验证图片格式
+    const { mimeType: validMimeType, format } = await this.validateImage(imageBuffer);
+    mimeType = validMimeType;
+    
+    // 更新文件扩展名
+    const ext = format === 'jpeg' ? 'jpg' : format;
+    fileName = fileName.replace(/\.[^.]+$/, '') + '.' + ext;
+    
+    // 记录验证后的图片信息
+    const originalSize = imageBuffer.length;
+    const originalMB = (originalSize / (1024 * 1024)).toFixed(2);
+    logger.info(`验证后的图片: 类型=${mimeType}, 大小=${originalMB}MB`);
+    
+    // 2. 强制压缩超过10MB的图片
+    if (originalSize > MAX_SIZE) {
+      const result = await compressImage(imageBuffer, mimeType);
+      imageBuffer = result.buffer;
+      mimeType = result.mimeType;
+      
+      // 更新文件扩展名为正确格式
+      if (mimeType === 'image/jpeg') {
+        fileName = fileName.replace(/\.[^.]+$/, '.jpg');
+      } else if (mimeType.includes('gif')) {
+        fileName = fileName.replace(/\.[^.]+$/, '.gif');
+      } else if (mimeType.includes('webp')) {
+        fileName = fileName.replace(/\.[^.]+$/, '.webp');
+      }
+    }
+
+    // 创建文件对象
+    const file = new File([imageBuffer], fileName, { type: mimeType });
+    
+    // 最终大小验证
+    if (file.size > MAX_SIZE) {
+      const sizeMB = (file.size / (1024 * 1024)).toFixed(2);
+      throw new Error(`压缩失败！图片大小${sizeMB}MB仍超过10MB限制`);
+    }
+    
+    // 记录最终上传信息
+    const finalMB = (file.size / (1024 * 1024)).toFixed(2);
+    logger.info(`最终上传图片: 类型=${mimeType}, 大小=${finalMB}MB`);
+    
+    form.append('image', file);
+
+    // 上传逻辑
+    try {
       const uploadUrl = `${this.apiendpoint}/image/upload?token=${this.token}`;
-      // logger.info(`尝试使用 axios 发送图片请求到: ${uploadUrl}`);
 
       const axiosConfig: AxiosRequestConfig = {
-        headers: {}, 
+        headers: {},
         maxBodyLength: Infinity,
         maxContentLength: Infinity,
       };
-      
+
       const response = await axios.post(uploadUrl, form, axiosConfig);
       const res = response.data;
 
       if (res.code !== 1) {
         throw new Error(`图片上传失败：${res.msg}，响应码${res.code}`);
       }
+      
+      logger.info(`图片上传成功: key=${res.data.imageKey}`);
       return res.data.imageKey;
 
     } catch (error: any) {
@@ -112,13 +270,10 @@ export default class Internal {
         logger.error(`Axios 响应体:`, error.response.data);
         logger.error(`Axios 响应头:`, error.response.headers);
       }
-      for (const [key, value] of form.entries()) {
-        logger.info(key, value);
-      }
       throw new Error(`图片上传失败：${error.message}`);
     }
   }
-
+  
   async uploadVideo(video: string | Buffer | any): Promise<string> {
     const form = new FormData();
     let fileName = 'video.mp4';
@@ -177,7 +332,7 @@ export default class Internal {
       }
       const uploadUrl = `${this.apiendpoint}/video/upload?token=${this.token}`;
       // logger.info(`尝试使用 axios 发送视频请求到: ${uploadUrl}`);
-      
+
       const axiosConfig: AxiosRequestConfig = {
         headers: {},
         maxBodyLength: Infinity,
@@ -264,9 +419,9 @@ export default class Internal {
 
       const uploadUrl = `${this.apiendpoint}/file/upload?token=${this.token}`;
       // logger.info(`尝试使用 axios 发送文件请求到: ${uploadUrl}`);
-      
+
       const axiosConfig: AxiosRequestConfig = {
-        headers: {}, 
+        headers: {},
         maxBodyLength: Infinity,
         maxContentLength: Infinity,
       };
@@ -297,5 +452,24 @@ export default class Internal {
     const payload = { msgId, chatId, chatType }
     logger.info(`撤回消息: ${JSON.stringify(payload)}`);
     return this.http.post(`/bot/recall?token=${this.token}`, payload)
+  }
+
+
+  async setBoard(chatId: string, contentType: FormatType, content: string, options: { memberId?: string, expireTime?: number } = {}) {
+    const chatType = chatId.split(':')[1];
+    const payload = { chatId, chatType, contentType, content,
+      ...(options.memberId !== undefined && {memberId:options.memberId}),
+      ...(options.expireTime !== undefined && {memberId:options.expireTime})
+    }
+    
+    return this.http.post(`/bot/board?token=${this.token}`, payload)
+  }
+
+  async setAllBoard(chatId: string, contentType: FormatType, content: string, options: {expireTime?: number } = {}) {
+    const chatType = chatId.split(':')[1];
+    const payload = { chatId, chatType, contentType, content,
+      ...(options.expireTime !== undefined && {memberId:options.expireTime})
+    }
+    return this.http.post(`/bot/board-all?token=${this.token}`, payload)
   }
 }
